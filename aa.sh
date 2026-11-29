@@ -1,6 +1,6 @@
 #!/bin/bash
 # =================================================================
-# OVH-SNIPER (官方原生 Clone + 环境变量 Build) 自动化管理面板
+# Navidrome Stat Docker Compose 独立管理面板
 # =================================================================
 
 # 颜色
@@ -10,11 +10,12 @@ YELLOW="\033[33m"
 CYAN="\033[36m"
 RESET="\033[0m"
 
-SERVICE_NAME="ovh-sniper"
-BASE_DIR="/opt/ovh-sniper"
-SRC_DIR="$BASE_DIR"
-REPO_URL="https://github.com/super888-png/stockhawk-ovh.git"
-SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+CONTAINER_NAME="navidrome_stat"
+IMAGE_NAME="stepaniah/navidrome-statistic:latest"
+BASE_DIR="/opt/docker/navidrome-stat"
+COMPOSE_FILE="$BASE_DIR/docker-compose.yml"
+ENV_FILE="$BASE_DIR/.env"
+DEFAULT_PORT="39421"
 
 # 检测依赖
 check_dependencies() {
@@ -26,43 +27,39 @@ check_dependencies() {
         echo -e "${RED}错误: 未检测到 Docker Compose 插件，请先安装！${RESET}"
         exit 1
     fi
-    if ! command -v git &> /dev/null; then
-        echo -e "${RED}错误: 未检测到 Git，请先安装 Git！${RESET}"
-        exit 1
-    fi
 }
 
-# 读取 .env 中的端口（若存在）
-get_env_port() {
-    if [ -f "$SRC_DIR/.env" ]; then
-        local p
-        p=$(grep -E '^PORT=' "$SRC_DIR/.env" | tail -n 1 | cut -d'=' -f2- | tr -d '[:space:]"')
-        [[ -n "$p" ]] && echo "$p" && return 0
-    fi
-    echo "8000"
-}
-
-# 动态获取服务端口与运行状态
+# 动态获取容器状态、镜像与映射端口
 get_status_info() {
-    local container_id
-    container_id=$(docker ps -q -f "name=${SERVICE_NAME}" -f "status=running" 2>/dev/null | head -n 1)
-
-    if [[ -n "$container_id" ]]; then
+    if [ "$(docker ps -q -f name=^/${CONTAINER_NAME}$)" ]; then
         status="${GREEN}运行中${RESET}"
-        webui_port=$(docker inspect -f '{{range $p, $conf := .NetworkSettings.Ports}}{{if $conf}}{{(index $conf 0).HostPort}}{{break}}{{end}}{{end}}' "$container_id" 2>/dev/null)
-        [[ -z "$webui_port" ]] && webui_port=$(get_env_port)
+    elif [ "$(docker ps -aq -f name=^/${CONTAINER_NAME}$)" ]; then
+        status="${RED}已停止${RESET}"
     else
-        if [ -d "$SRC_DIR/.git" ]; then
-            status="${RED}已停止${RESET}"
-        else
-            status="${RED}未部署${RESET}"
-        fi
-        webui_port="N/A"
+        status="${RED}未部署${RESET}"
+    fi
+
+    if [ "$(docker ps -aq -f name=^/${CONTAINER_NAME}$)" ]; then
+        img_version=$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null)
+        [[ -z "$img_version" ]] && img_version="$IMAGE_NAME"
+
+        # 动态抓取映射到容器 39421 端口的宿主机实际端口
+        stat_port=$(docker inspect -f '{{(index (index .NetworkSettings.Ports "39421/tcp") 0).HostPort}}' "$CONTAINER_NAME" 2>/dev/null)
+        [[ -z "$stat_port" ]] && stat_port="$DEFAULT_PORT"
+        port_display="${stat_port}"
+
+        navidrome_url=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" 2>/dev/null | grep '^NAVIDROME_URL=' | cut -d'=' -f2-)
+        [[ -z "$navidrome_url" ]] && navidrome_url="未设置"
+    else
+        img_version="${RED}未安装${RESET}"
+        port_display="N/A"
+        navidrome_url="N/A"
     fi
 }
 
+# 获取公网 IP (兼容双栈环境)
 get_public_ip() {
-    local mode=${1:-"auto"} # auto: 自动, v4: 强制IPv4, v6: 强制IPv6
+    local mode=${1:-"auto"}
     local ip=""
 
     if [[ "$mode" == "v4" ]]; then
@@ -84,223 +81,189 @@ get_public_ip() {
     echo "127.0.0.1" && return 0
 }
 
-# 生成随机 SECRET_KEY
-gen_secret_key() {
-    if command -v python3 &> /dev/null; then
-        python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+# 处理绝对路径与相对路径转换
+get_real_path() {
+    local input_path="$1"
+    local default_path="$2"
+    [[ -z "$input_path" ]] && input_path="$default_path"
+
+    if [[ "$input_path" == "./"* ]]; then
+        echo "$BASE_DIR/${input_path#./}"
     else
-        head -c 48 /dev/urandom | base64 | tr -d '\n/+='
+        echo "$input_path"
     fi
 }
 
-# 更新或写入 .env 键值
-set_env_kv() {
-    local key="$1"
-    local val="$2"
-    local file="$SRC_DIR/.env"
-    if grep -qE "^#?\s*${key}=" "$file"; then
-        sed -i "s|^#*\s*${key}=.*|${key}=${val}|" "$file"
-    else
-        echo "${key}=${val}" >> "$file"
-    fi
-}
-
-# 部署核心逻辑
-install_sniper() {
+# 部署 Navidrome Stat
+install_utils() {
     check_dependencies
 
-    echo -e "${CYAN}====== 1. 基础配置 ======${RESET}"
-    echo -ne "${YELLOW}请输入监听端口 (对应 PORT) [默认: 8000]: ${RESET}"
-    read -r custom_port
-    [[ -z "$custom_port" ]] && custom_port="8000"
-
-    echo -ne "${YELLOW}请输入绑定地址 (对应 BIND_ADDR，反代建议 127.0.0.1) [默认: 0.0.0.0]: ${RESET}"
-    read -r bind_addr
-    [[ -z "$bind_addr" ]] && bind_addr="0.0.0.0"
-
-    echo -ne "${YELLOW}是否启用 HTTPS Cookie 安全标记 (COOKIE_SECURE: 0/1) [默认: 0]: ${RESET}"
-    read -r cookie_secure
-    [[ -z "$cookie_secure" ]] && cookie_secure="0"
-
-    echo -ne "${YELLOW}请输入默认语言 (zh/en) [默认: zh]: ${RESET}"
-    read -r default_lang
-    [[ -z "$default_lang" ]] && default_lang="zh"
-
-    # 克隆官方仓库
-    if [ ! -d "$SRC_DIR/.git" ]; then
-        echo -e "\n${YELLOW}正在克隆官方 GitHub 仓库...${RESET}"
-        mkdir -p "$SRC_DIR"
-        local tmp_clone="/tmp/stockhawk_ovh_clone_$$"
-        rm -rf "$tmp_clone"
-        if git clone "$REPO_URL" "$tmp_clone"; then
-            # 移动所有文件（含隐藏文件，排除 . 和 ..）
-            shopt -s dotglob nullglob
-            for item in "$tmp_clone"/*; do
-                local base_item
-                base_item=$(basename "$item")
-                # 若目标目录已存在同名脚本且为同一文件，跳过覆盖
-                if [ -e "$SRC_DIR/$base_item" ] && [ "$(readlink -f "$SRC_DIR/$base_item" 2>/dev/null)" = "$SCRIPT_PATH" ]; then
-                    continue
-                fi
-                mv "$item" "$SRC_DIR/"
-            done
-            shopt -u dotglob nullglob
-            rm -rf "$tmp_clone"
-        else
-            rm -rf "$tmp_clone"
-            echo -e "${RED}错误: 仓库克隆失败，请检查网络！${RESET}"
-            return 1
-        fi
-    else
-        echo -e "\n${GREEN}检测到本地已存在官方仓库，正在同步最新代码...${RESET}"
-        cd "$SRC_DIR" && git pull
-    fi
-
-    cd "$SRC_DIR" || return 1
-
-    # 初始化并配置 .env
-    if [ ! -f ".env" ]; then
-        if [ -f ".env.example" ]; then
-            cp .env.example .env
-        else
-            touch .env
-        fi
-    fi
-
-    local current_secret
-    current_secret=$(grep -E '^SECRET_KEY=' .env | tail -n 1 | cut -d'=' -f2-)
-    if [[ -z "$current_secret" || "$current_secret" == *"change-me"* ]]; then
-        local new_secret
-        new_secret=$(gen_secret_key)
-        set_env_kv "SECRET_KEY" "$new_secret"
-        echo -e "${GREEN}已自动生成强随机 SECRET_KEY（请妥善备份 .env，丢失后无法解密已保存 Key）。${RESET}"
-    fi
-
-    set_env_kv "PORT" "$custom_port"
-    set_env_kv "BIND_ADDR" "$bind_addr"
-    set_env_kv "COOKIE_SECURE" "$cookie_secure"
-    set_env_kv "DEFAULT_LANG" "$default_lang"
-    chmod 600 .env
-
-    # 持久化目录准备
-    mkdir -p data
-
-    echo -e "\n${YELLOW}正在执行官方 Compose 构建并启动服务...${RESET}"
-    docker compose up -d --build
-
-    echo -e "${YELLOW}正在等待服务拉起 (约 5 秒)...${RESET}"
-    sleep 5
-
-    get_status_info
+    mkdir -p "$BASE_DIR"
     DETECT_IP=$(get_public_ip)
-    echo -e "${GREEN}====================================================${RESET}"
-    echo -e "${GREEN}        OVH-SNIPER 集群编译并启动成功！             ${RESET}"
-    echo -e "${GREEN}====================================================${RESET}"
-    echo -e "${YELLOW}访问地址       : http://${DETECT_IP}:${custom_port}${RESET}"
-    echo -e "${YELLOW}绑定监听       : ${bind_addr}:${custom_port}${RESET}"
-    echo -e "${YELLOW}仓库所在路径   : ${SRC_DIR}${RESET}"
-    echo -e "${GREEN}----------------------------------------------------${RESET}"
-    echo -e "${CYAN}下一步建议：执行菜单 [9] 创建管理员账号 (create-admin)${RESET}"
-    echo -e "${GREEN}====================================================${RESET}"
-}
 
-# 原生更新：拉取代码 + 重新 Build
-update_sniper() {
-    if [ ! -d "$SRC_DIR/.git" ]; then
-        echo -e "${RED}错误: 未检测到克隆的仓库，请先执行选项 1！${RESET}"
+    echo -e "${CYAN}====== 1. 目录挂载自定义配置 ======${RESET}"
+    echo -e "${YELLOW}提示: 直接回车将默认挂载到 ${BASE_DIR}/data。${RESET}"
+
+    echo -ne "${YELLOW}请输入数据(data)本地挂载路径 [默认: ${BASE_DIR}/data]: ${RESET}"
+    read -r input_data
+    local path_data_raw="${input_data:-${BASE_DIR}/data}"
+    local real_path_data
+    real_path_data=$(get_real_path "$path_data_raw" "${BASE_DIR}/data")
+
+    mkdir -p "$real_path_data"
+
+    echo -e "\n${CYAN}====== 2. 端口与 Navidrome 连接配置 ======${RESET}"
+
+    echo -ne "${YELLOW}请输入宿主机访问端口 [默认: ${DEFAULT_PORT}]: ${RESET}"
+    read -r custom_port
+    [[ -z "$custom_port" ]] && custom_port="$DEFAULT_PORT"
+    if ! [[ "$custom_port" =~ ^[0-9]+$ ]] || [ "$custom_port" -lt 1 ] || [ "$custom_port" -gt 65535 ]; then
+        echo -e "${RED}错误: 端口必须是 1-65535 之间的纯数字！${RESET}"
         return
     fi
 
-    echo -e "${YELLOW}正在同步最新的远程官方代码...${RESET}"
-    cd "$SRC_DIR" || return
-    git pull
+    echo -ne "${YELLOW}请输入 Navidrome 地址 NAVIDROME_URL (例如 https://navidrome.example.com): ${RESET}"
+    read -r navidrome_url_input
+    if [[ -z "$navidrome_url_input" ]]; then
+        echo -e "${RED}错误: NAVIDROME_URL 不能为空！${RESET}"
+        return
+    fi
 
-    [ -f ".env" ] && chmod 600 .env
+    echo -ne "${YELLOW}请输入 Navidrome 用户名 NAVIDROME_USER: ${RESET}"
+    read -r navidrome_user_input
+    if [[ -z "$navidrome_user_input" ]]; then
+        echo -e "${RED}错误: NAVIDROME_USER 不能为空！${RESET}"
+        return
+    fi
 
-    echo -e "${YELLOW}正在重编镜像并热更新容器...${RESET}"
-    docker compose up -d --build --remove-orphans
-    echo -e "${GREEN}OVH-SNIPER 集群更新并重编完成！${RESET}"
+    echo -ne "${YELLOW}请输入 Navidrome 密码 NAVIDROME_PASS: ${RESET}"
+    read -rs navidrome_pass_input
+    echo ""
+    if [[ -z "$navidrome_pass_input" ]]; then
+        echo -e "${RED}错误: NAVIDROME_PASS 不能为空！${RESET}"
+        return
+    fi
+
+    local default_token
+    if command -v openssl &> /dev/null; then
+        default_token=$(openssl rand -hex 24)
+    else
+        default_token=$(date +%s%N | sha256sum | cut -c1-32)
+    fi
+
+    echo -ne "${YELLOW}请输入统计接口令牌 STATS_API_TOKEN [留空自动生成]: ${RESET}"
+    read -r stats_token_input
+    [[ -z "$stats_token_input" ]] && stats_token_input="$default_token"
+
+    echo -ne "${YELLOW}请输入时区 TZ [默认: Asia/Shanghai]: ${RESET}"
+    read -r tz_val
+    [[ -z "$tz_val" ]] && tz_val="Asia/Shanghai"
+
+    echo -e "${YELLOW}正在生成 .env 与 docker-compose.yml...${RESET}"
+    cat <<EOF > "$ENV_FILE"
+NAVIDROME_URL=${navidrome_url_input}
+NAVIDROME_USER=${navidrome_user_input}
+NAVIDROME_PASS=${navidrome_pass_input}
+STATS_API_TOKEN=${stats_token_input}
+TZ=${tz_val}
+EOF
+    chmod 600 "$ENV_FILE"
+
+    cat <<EOF > "$COMPOSE_FILE"
+services:
+  navidrome-stat:
+    image: ${IMAGE_NAME}
+    container_name: ${CONTAINER_NAME}
+    user: "1000:1000"
+    restart: unless-stopped
+    ports:
+      - "${custom_port}:39421"
+    volumes:
+      - ${path_data_raw}:/data
+    environment:
+      TZ: \${TZ:-Asia/Shanghai}
+      NAVIDROME_URL: \${NAVIDROME_URL:?Set NAVIDROME_URL in .env}
+      NAVIDROME_USER: \${NAVIDROME_USER:?Set NAVIDROME_USER in .env}
+      NAVIDROME_PASS: \${NAVIDROME_PASS:?Set NAVIDROME_PASS in .env}
+      STATS_API_TOKEN: \${STATS_API_TOKEN:?Set STATS_API_TOKEN in .env}
+      DATABASE_URL: /data/navidrome_stats.db
+EOF
+
+    echo -e "${YELLOW}正在通过 Docker Compose 启动 Navidrome Stat...${RESET}"
+    (cd "$BASE_DIR" && docker compose up -d --force-recreate)
+
+    echo -e "${YELLOW}等待容器初始化 (约3秒)...${RESET}"
+    sleep 3
+
+    echo -e "${GREEN}================================${RESET}"
+    echo -e "${GREEN}   Navidrome Stat 部署成功！     ${RESET}"
+    echo -e "${GREEN}================================${RESET}"
+    echo -e "${YELLOW}本地访问地址   : http://${DETECT_IP}:${custom_port}${RESET}"
+    echo -e "${YELLOW}Navidrome 地址 : ${navidrome_url_input}${RESET}"
+    echo -e "${YELLOW}STATS_API_TOKEN: ${stats_token_input}${RESET}"
+    echo -e "${YELLOW}数据挂载路径   : ${real_path_data}${RESET}"
+    echo -e "${YELLOW}配置文件路径   : ${COMPOSE_FILE}${RESET}"
+    echo -e "${GREEN}================================${RESET}"
 }
 
-# 彻底卸载
-uninstall_sniper() {
-    echo -ne "${RED}确定要停止并卸载 OVH-SNIPER 容器集群吗？(y/n): ${RESET}"
+# 更新镜像
+update_utils() {
+    if [[ ! -f "$COMPOSE_FILE" ]]; then
+        echo -e "${RED}错误: 未检测到配置文件，请先执行选项 1 进行部署！${RESET}"
+        return
+    fi
+    echo -e "${YELLOW}正在从远端拉取 Navidrome Stat 最新镜像...${RESET}"
+    (cd "$BASE_DIR" && docker compose pull && docker compose up -d --remove-orphans)
+    echo -e "${GREEN}更新完成！容器已处于最新状态。${RESET}"
+}
+
+# 卸载容器
+uninstall_utils() {
+    echo -e "${RED}警告: 卸载如果清理数据，将永久丢失您的统计数据库及配置！${RESET}"
+    echo -ne "${YELLOW}确定要卸载并删除 ${CONTAINER_NAME} 容器吗？(y/n): ${RESET}"
     read -r confirm
     if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
-        if [ -d "$SRC_DIR/.git" ] || [ -f "$SRC_DIR/docker-compose.yml" ]; then
-            cd "$SRC_DIR" && docker compose down
-            echo -e "${GREEN}容器与网络已被安全停止并移除。${RESET}"
-            echo -ne "${YELLOW}是否同步连根拔除本地克隆的【全部源码、配置及持久化数据】？(y/n): ${RESET}"
+        if [ -f "$COMPOSE_FILE" ]; then
+            (cd "$BASE_DIR" && docker compose down)
+            echo -e "${GREEN}容器已停止并移除。${RESET}"
+            echo -ne "${RED}【高风险】是否同时彻底删除本地全量挂载的数据目录 (${BASE_DIR})？(y/n): ${RESET}"
             read -r clean_data
             if [ "$clean_data" = "y" ] || [ "$clean_data" = "Y" ]; then
                 rm -rf "$BASE_DIR"
-                echo -e "${GREEN}本地所有源码与持久化数据已被彻底清除！${RESET}"
+                echo -e "${GREEN}本地所有配置及数据已被彻底销毁。${RESET}"
             fi
         else
-            echo -e "${YELLOW}未检测到运行中的 compose 环境，跳过物理删除。${RESET}"
+            docker rm -f "$CONTAINER_NAME" 2>/dev/null
         fi
+        echo -e "${GREEN}卸载完成！${RESET}"
     fi
 }
 
-# 生命周期管理
-start_sniper() {
-    [ ! -d "$SRC_DIR/.git" ] && echo -e "${RED}错误: 未检测到仓库，请先部署！${RESET}" && return
-    cd "$SRC_DIR" && docker compose start && echo -e "${GREEN}原生集群已全面启动${RESET}"
-}
-
-stop_sniper() {
-    [ ! -d "$SRC_DIR/.git" ] && echo -e "${RED}错误: 未检测到仓库，请先部署！${RESET}" && return
-    cd "$SRC_DIR" && docker compose stop && echo -e "${YELLOW}原生集群已安全停止${RESET}"
-}
-
-restart_sniper() {
-    [ ! -d "$SRC_DIR/.git" ] && echo -e "${RED}错误: 未检测到仓库，请先部署！${RESET}" && return
-    cd "$SRC_DIR" && docker compose restart && echo -e "${GREEN}原生集群已平滑重启${RESET}"
-}
-
-logs_sniper() {
-    [ ! -d "$SRC_DIR/.git" ] && echo -e "${RED}错误: 未检测到仓库，请先部署！${RESET}" && return
-    cd "$SRC_DIR" && docker compose logs -f --tail=100
-}
-
-create_admin_sniper() {
-    [ ! -d "$SRC_DIR/.git" ] && echo -e "${RED}错误: 未检测到仓库，请先部署！${RESET}" && return
-    cd "$SRC_DIR" || return
-    echo -e "${CYAN}正在进入容器创建管理员账号...${RESET}"
-    docker compose exec "$SERVICE_NAME" python -m app.cli create-admin
-}
+start_utils() { (cd "$BASE_DIR" && docker compose start) && echo -e "${GREEN}容器已启动${RESET}"; }
+stop_utils() { (cd "$BASE_DIR" && docker compose stop) && echo -e "${YELLOW}容器已停止${RESET}"; }
+restart_utils() { (cd "$BASE_DIR" && docker compose restart) && echo -e "${GREEN}容器已重启${RESET}"; }
+logs_utils() { docker logs -f "$CONTAINER_NAME"; }
 
 show_info() {
     get_status_info
-    local DETECT_IP
-    DETECT_IP=$(get_public_ip)
-    local bind_addr="0.0.0.0"
-    local cookie_secure="0"
-    local default_lang="en"
-    if [ -f "$SRC_DIR/.env" ]; then
-        bind_addr=$(grep -E '^BIND_ADDR=' "$SRC_DIR/.env" | tail -n 1 | cut -d'=' -f2-)
-        cookie_secure=$(grep -E '^COOKIE_SECURE=' "$SRC_DIR/.env" | tail -n 1 | cut -d'=' -f2-)
-        default_lang=$(grep -E '^DEFAULT_LANG=' "$SRC_DIR/.env" | tail -n 1 | cut -d'=' -f2-)
-    fi
-    echo -e "${GREEN}====================================================${RESET}"
-    echo -e "${YELLOW}集群运行状态     : $status"
-    echo -e "${YELLOW}前端访问地址     : http://${DETECT_IP}:${webui_port}${RESET}"
-    echo -e "${YELLOW}监听地址/端口    : ${bind_addr:-0.0.0.0}:${webui_port}${RESET}"
-    echo -e "${YELLOW}COOKIE_SECURE    : ${cookie_secure:-0}${RESET}"
-    echo -e "${YELLOW}DEFAULT_LANG     : ${default_lang:-en}${RESET}"
-    echo -e "${YELLOW}配置与数据目录   : ${SRC_DIR}${RESET}"
-    echo -e "${GREEN}====================================================${RESET}"
+    echo -e "${GREEN}================================${RESET}"
+    echo -e "${YELLOW}当前状态       : $status"
+    echo -e "${YELLOW}镜像名称       : ${img_version}${RESET}"
+    echo -e "${YELLOW}当前映射端口   : ${port_display}${RESET}"
+    echo -e "${YELLOW}NAVIDROME_URL  : ${navidrome_url}${RESET}"
+    echo -e "${YELLOW}配置目录       : ${BASE_DIR}${RESET}"
+    echo -e "${GREEN}================================${RESET}"
 }
 
 menu() {
     clear
     get_status_info
-    echo -e "${GREEN}===================================${RESET}"
-    echo -e "${GREEN}   ◈  OVH-SNIPER 抢购管理面板  ◈   ${RESET}"
-    echo -e "${GREEN}===================================${RESET}"
-    echo -e "${GREEN}集群状态 :${RESET} $status"
-    echo -e "${GREEN}服务端口 :${RESET} ${YELLOW}${webui_port}${RESET}"
-    echo -e "${GREEN}===================================${RESET}"
+    echo -e "${GREEN}================================${RESET}"
+    echo -e "${GREEN}  ◈ Navidrome Stat 管理面板 ◈    ${RESET}"
+    echo -e "${GREEN}================================${RESET}"
+    echo -e "${GREEN}状态 :${RESET} $status"
+    echo -e "${GREEN}端口 :${RESET} ${YELLOW}${port_display}${RESET}"
+    echo -e "${GREEN}================================${RESET}"
     echo -e "${GREEN}1. 部署启动${RESET}"
     echo -e "${GREEN}2. 更新容器${RESET}"
     echo -e "${GREEN}3. 卸载容器${RESET}"
@@ -309,21 +272,19 @@ menu() {
     echo -e "${GREEN}6. 重启容器${RESET}"
     echo -e "${GREEN}7. 查看日志${RESET}"
     echo -e "${GREEN}8. 查看配置${RESET}"
-    echo -e "${GREEN}9. 创建管理员${RESET}"
     echo -e "${GREEN}0. 退出${RESET}"
-    echo -e "${GREEN}===================================${RESET}"
+    echo -e "${GREEN}================================${RESET}"
     echo -ne "${GREEN}请输入选项: ${RESET}"
     read -r choice
     case "$choice" in
-        1) install_sniper ;;
-        2) update_sniper ;;
-        3) uninstall_sniper ;;
-        4) start_sniper ;;
-        5) stop_sniper ;;
-        6) restart_sniper ;;
-        7) logs_sniper ;;
+        1) install_utils ;;
+        2) update_utils ;;
+        3) uninstall_utils ;;
+        4) start_utils ;;
+        5) stop_utils ;;
+        6) restart_utils ;;
+        7) logs_utils ;;
         8) show_info ;;
-        9) create_admin_sniper ;;
         0) exit 0 ;;
         *) echo -e "${RED}无效选项${RESET}" ;;
     esac

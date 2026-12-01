@@ -1,6 +1,6 @@
 #!/bin/bash
 # =================================================================
-# Navidrome Stat Docker Compose 独立管理面板
+# yundu Docker Compose 独立管理面板
 # =================================================================
 
 # 颜色
@@ -10,12 +10,12 @@ YELLOW="\033[33m"
 CYAN="\033[36m"
 RESET="\033[0m"
 
-CONTAINER_NAME="navidrome_stat"
-IMAGE_NAME="stepaniah/navidrome-statistic:latest"
-BASE_DIR="/opt/docker/navidrome-stat"
+SERVICE_NAME="yundu"
+CONTAINER_NAME="yundu"
+IMAGE_NAME="ghcr.io/sonthyr/yundu:latest"
+BASE_DIR="/opt/docker/yundu"
 COMPOSE_FILE="$BASE_DIR/docker-compose.yml"
-ENV_FILE="$BASE_DIR/.env"
-DEFAULT_PORT="39421"
+DEFAULT_PORT="9090"
 
 # 检测依赖
 check_dependencies() {
@@ -43,17 +43,17 @@ get_status_info() {
         img_version=$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null)
         [[ -z "$img_version" ]] && img_version="$IMAGE_NAME"
 
-        # 动态抓取映射到容器 39421 端口的宿主机实际端口
-        stat_port=$(docker inspect -f '{{(index (index .NetworkSettings.Ports "39421/tcp") 0).HostPort}}' "$CONTAINER_NAME" 2>/dev/null)
-        [[ -z "$stat_port" ]] && stat_port="$DEFAULT_PORT"
-        port_display="${stat_port}"
+        # 动态抓取映射到容器 9090 端口的宿主机实际端口
+        webui_port=$(docker inspect -f '{{(index (index .NetworkSettings.Ports "9090/tcp") 0).HostPort}}' "$CONTAINER_NAME" 2>/dev/null)
+        [[ -z "$webui_port" ]] && webui_port="$DEFAULT_PORT"
+        port_display="${webui_port}"
 
-        navidrome_url=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" 2>/dev/null | grep '^NAVIDROME_URL=' | cut -d'=' -f2-)
-        [[ -z "$navidrome_url" ]] && navidrome_url="未设置"
+        tz_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" 2>/dev/null | grep '^TZ=' | cut -d'=' -f2-)
+        [[ -z "$tz_env" ]] && tz_env="未设置"
     else
         img_version="${RED}未安装${RESET}"
         port_display="N/A"
-        navidrome_url="N/A"
+        tz_env="N/A"
     fi
 }
 
@@ -94,7 +94,21 @@ get_real_path() {
     fi
 }
 
-# 部署 Navidrome Stat
+# 打印首次初始化令牌 SETUP_TOKEN（若日志中存在）
+print_setup_token_hint() {
+    if docker ps -aq -f name=^/${CONTAINER_NAME}$ &> /dev/null; then
+        local token_line
+        token_line=$(docker logs "$CONTAINER_NAME" 2>&1 | grep -i "SETUP_TOKEN" | tail -n 5)
+        if [[ -n "$token_line" ]]; then
+            echo -e "${CYAN}检测到日志中的 SETUP_TOKEN 相关输出:${RESET}"
+            echo "$token_line"
+        else
+            echo -e "${YELLOW}提示: 可通过选项 7 或执行 'docker compose logs ${SERVICE_NAME}' 查看首次初始化令牌 (SETUP_TOKEN)。${RESET}"
+        fi
+    fi
+}
+
+# 部署 yundu
 install_utils() {
     check_dependencies
 
@@ -102,17 +116,17 @@ install_utils() {
     DETECT_IP=$(get_public_ip)
 
     echo -e "${CYAN}====== 1. 目录挂载自定义配置 ======${RESET}"
-    echo -e "${YELLOW}提示: 直接回车将默认挂载到 ${BASE_DIR}/data。${RESET}"
+    echo -e "${YELLOW}提示: 直接回车将默认挂载 ./data 到容器 /app/data（宿主机实际路径为 ${BASE_DIR}/data）。${RESET}"
 
-    echo -ne "${YELLOW}请输入数据(data)本地挂载路径 [默认: ${BASE_DIR}/data]: ${RESET}"
+    echo -ne "${YELLOW}请输入数据(data)挂载路径 [默认: ./data]: ${RESET}"
     read -r input_data
-    local path_data_raw="${input_data:-${BASE_DIR}/data}"
+    local path_data_raw="${input_data:-./data}"
     local real_path_data
     real_path_data=$(get_real_path "$path_data_raw" "${BASE_DIR}/data")
 
     mkdir -p "$real_path_data"
 
-    echo -e "\n${CYAN}====== 2. 端口与 Navidrome 连接配置 ======${RESET}"
+    echo -e "\n${CYAN}====== 2. 端口与环境变量配置 ======${RESET}"
 
     echo -ne "${YELLOW}请输入宿主机访问端口 [默认: ${DEFAULT_PORT}]: ${RESET}"
     read -r custom_port
@@ -122,88 +136,39 @@ install_utils() {
         return
     fi
 
-    echo -ne "${YELLOW}请输入 Navidrome 地址 NAVIDROME_URL (例如 https://navidrome.example.com): ${RESET}"
-    read -r navidrome_url_input
-    if [[ -z "$navidrome_url_input" ]]; then
-        echo -e "${RED}错误: NAVIDROME_URL 不能为空！${RESET}"
-        return
-    fi
-
-    echo -ne "${YELLOW}请输入 Navidrome 用户名 NAVIDROME_USER: ${RESET}"
-    read -r navidrome_user_input
-    if [[ -z "$navidrome_user_input" ]]; then
-        echo -e "${RED}错误: NAVIDROME_USER 不能为空！${RESET}"
-        return
-    fi
-
-    echo -ne "${YELLOW}请输入 Navidrome 密码 NAVIDROME_PASS: ${RESET}"
-    read -rs navidrome_pass_input
-    echo ""
-    if [[ -z "$navidrome_pass_input" ]]; then
-        echo -e "${RED}错误: NAVIDROME_PASS 不能为空！${RESET}"
-        return
-    fi
-
-    local default_token
-    if command -v openssl &> /dev/null; then
-        default_token=$(openssl rand -hex 24)
-    else
-        default_token=$(date +%s%N | sha256sum | cut -c1-32)
-    fi
-
-    echo -ne "${YELLOW}请输入统计接口令牌 STATS_API_TOKEN [留空自动生成]: ${RESET}"
-    read -r stats_token_input
-    [[ -z "$stats_token_input" ]] && stats_token_input="$default_token"
-
     echo -ne "${YELLOW}请输入时区 TZ [默认: Asia/Shanghai]: ${RESET}"
     read -r tz_val
     [[ -z "$tz_val" ]] && tz_val="Asia/Shanghai"
 
-    echo -e "${YELLOW}正在生成 .env 与 docker-compose.yml...${RESET}"
-    cat <<EOF > "$ENV_FILE"
-NAVIDROME_URL=${navidrome_url_input}
-NAVIDROME_USER=${navidrome_user_input}
-NAVIDROME_PASS=${navidrome_pass_input}
-STATS_API_TOKEN=${stats_token_input}
-TZ=${tz_val}
-EOF
-    chmod 600 "$ENV_FILE"
-
+    echo -e "${YELLOW}正在生成 docker-compose.yml...${RESET}"
     cat <<EOF > "$COMPOSE_FILE"
 services:
-  navidrome-stat:
+  ${SERVICE_NAME}:
     image: ${IMAGE_NAME}
     container_name: ${CONTAINER_NAME}
-    user: "1000:1000"
     restart: unless-stopped
     ports:
-      - "${custom_port}:39421"
+      - "${custom_port}:9090"
     volumes:
-      - ${path_data_raw}:/data
+      - ${path_data_raw}:/app/data
     environment:
-      TZ: \${TZ:-Asia/Shanghai}
-      NAVIDROME_URL: \${NAVIDROME_URL:?Set NAVIDROME_URL in .env}
-      NAVIDROME_USER: \${NAVIDROME_USER:?Set NAVIDROME_USER in .env}
-      NAVIDROME_PASS: \${NAVIDROME_PASS:?Set NAVIDROME_PASS in .env}
-      STATS_API_TOKEN: \${STATS_API_TOKEN:?Set STATS_API_TOKEN in .env}
-      DATABASE_URL: /data/navidrome_stats.db
+      - TZ=${tz_val}
 EOF
 
-    echo -e "${YELLOW}正在通过 Docker Compose 启动 Navidrome Stat...${RESET}"
+    echo -e "${YELLOW}正在通过 Docker Compose 启动 ${SERVICE_NAME}...${RESET}"
     (cd "$BASE_DIR" && docker compose up -d --force-recreate)
 
     echo -e "${YELLOW}等待容器初始化 (约3秒)...${RESET}"
     sleep 3
 
     echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}   Navidrome Stat 部署成功！     ${RESET}"
+    echo -e "${GREEN}   yundu 部署成功！             ${RESET}"
     echo -e "${GREEN}================================${RESET}"
-    echo -e "${YELLOW}本地访问地址   : http://${DETECT_IP}:${custom_port}${RESET}"
-    echo -e "${YELLOW}Navidrome 地址 : ${navidrome_url_input}${RESET}"
-    echo -e "${YELLOW}STATS_API_TOKEN: ${stats_token_input}${RESET}"
-    echo -e "${YELLOW}数据挂载路径   : ${real_path_data}${RESET}"
+    echo -e "${YELLOW}访问地址       : http://${DETECT_IP}:${custom_port}${RESET}"
+    echo -e "${YELLOW}数据挂载路径   : ${real_path_data} -> /app/data${RESET}"
     echo -e "${YELLOW}配置文件路径   : ${COMPOSE_FILE}${RESET}"
     echo -e "${GREEN}================================${RESET}"
+    print_setup_token_hint
 }
 
 # 更新镜像
@@ -212,14 +177,14 @@ update_utils() {
         echo -e "${RED}错误: 未检测到配置文件，请先执行选项 1 进行部署！${RESET}"
         return
     fi
-    echo -e "${YELLOW}正在从远端拉取 Navidrome Stat 最新镜像...${RESET}"
+    echo -e "${YELLOW}正在从远端拉取 yundu 最新镜像...${RESET}"
     (cd "$BASE_DIR" && docker compose pull && docker compose up -d --remove-orphans)
     echo -e "${GREEN}更新完成！容器已处于最新状态。${RESET}"
 }
 
 # 卸载容器
 uninstall_utils() {
-    echo -e "${RED}警告: 卸载如果清理数据，将永久丢失您的统计数据库及配置！${RESET}"
+    echo -e "${RED}警告: 卸载如果清理数据，将永久丢失您的 yundu 数据目录！${RESET}"
     echo -ne "${YELLOW}确定要卸载并删除 ${CONTAINER_NAME} 容器吗？(y/n): ${RESET}"
     read -r confirm
     if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
@@ -242,7 +207,13 @@ uninstall_utils() {
 start_utils() { (cd "$BASE_DIR" && docker compose start) && echo -e "${GREEN}容器已启动${RESET}"; }
 stop_utils() { (cd "$BASE_DIR" && docker compose stop) && echo -e "${YELLOW}容器已停止${RESET}"; }
 restart_utils() { (cd "$BASE_DIR" && docker compose restart) && echo -e "${GREEN}容器已重启${RESET}"; }
-logs_utils() { docker logs -f "$CONTAINER_NAME"; }
+logs_utils() {
+    if [ -f "$COMPOSE_FILE" ]; then
+        (cd "$BASE_DIR" && docker compose logs -f "$SERVICE_NAME")
+    else
+        docker logs -f "$CONTAINER_NAME"
+    fi
+}
 
 show_info() {
     get_status_info
@@ -250,16 +221,17 @@ show_info() {
     echo -e "${YELLOW}当前状态       : $status"
     echo -e "${YELLOW}镜像名称       : ${img_version}${RESET}"
     echo -e "${YELLOW}当前映射端口   : ${port_display}${RESET}"
-    echo -e "${YELLOW}NAVIDROME_URL  : ${navidrome_url}${RESET}"
+    echo -e "${YELLOW}时区 (TZ)      : ${tz_env}${RESET}"
     echo -e "${YELLOW}配置目录       : ${BASE_DIR}${RESET}"
     echo -e "${GREEN}================================${RESET}"
+    print_setup_token_hint
 }
 
 menu() {
     clear
     get_status_info
     echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}  ◈ Navidrome Stat 管理面板 ◈    ${RESET}"
+    echo -e "${GREEN}        ◈ 云渡 管理面板 ◈       ${RESET}"
     echo -e "${GREEN}================================${RESET}"
     echo -e "${GREEN}状态 :${RESET} $status"
     echo -e "${GREEN}端口 :${RESET} ${YELLOW}${port_display}${RESET}"
@@ -271,7 +243,7 @@ menu() {
     echo -e "${GREEN}5. 停止容器${RESET}"
     echo -e "${GREEN}6. 重启容器${RESET}"
     echo -e "${GREEN}7. 查看日志${RESET}"
-    echo -e "${GREEN}8. 查看配置${RESET}"
+    echo -e "${GREEN}8. 查看配置与令牌提示${RESET}"
     echo -e "${GREEN}0. 退出${RESET}"
     echo -e "${GREEN}================================${RESET}"
     echo -ne "${GREEN}请输入选项: ${RESET}"

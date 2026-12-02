@@ -1,6 +1,6 @@
 #!/bin/bash
 # =================================================================
-# Yundu Docker Compose 独立管理面板
+# SSL Center Docker Compose 独立管理面板
 # =================================================================
 
 # 颜色
@@ -10,12 +10,12 @@ YELLOW="\033[33m"
 CYAN="\033[36m"
 RESET="\033[0m"
 
-CONTAINER_NAME="yundu"
-IMAGE_NAME="ghcr.io/sonthyr/yundu:latest"
-BASE_DIR="/opt/yundu"
+CONTAINER_NAME="ssl-center"
+IMAGE_NAME="saitomikuya/ssl-center:latest"
+BASE_DIR="/opt/ssl-center"
 COMPOSE_FILE="$BASE_DIR/docker-compose.yml"
 ENV_FILE="$BASE_DIR/.env"
-DEFAULT_PORT="9090"
+DEFAULT_PORT="8080"
 
 # 检测依赖
 check_dependencies() {
@@ -43,16 +43,25 @@ get_status_info() {
         img_version=$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null)
         [[ -z "$img_version" ]] && img_version="$IMAGE_NAME"
 
-        # 动态抓取映射到容器 9090 端口的宿主机实际端口
-        yundu_port=$(docker inspect -f '{{(index (index .NetworkSettings.Ports "9090/tcp") 0).HostPort}}' "$CONTAINER_NAME" 2>/dev/null)
-        [[ -z "$yundu_port" ]] && yundu_port="$DEFAULT_PORT"
-        port_display="${yundu_port}"
+        # 动态抓取映射到容器 8080 端口的宿主机实际端口与绑定 IP
+        host_ip=$(docker inspect -f '{{(index (index .NetworkSettings.Ports "8080/tcp") 0).HostIp}}' "$CONTAINER_NAME" 2>/dev/null)
+        host_port=$(docker inspect -f '{{(index (index .NetworkSettings.Ports "8080/tcp") 0).HostPort}}' "$CONTAINER_NAME" 2>/dev/null)
+        [[ -z "$host_port" ]] && host_port="$DEFAULT_PORT"
+        if [[ -n "$host_ip" && "$host_ip" != "0.0.0.0" && "$host_ip" != "::" ]]; then
+            port_display="${host_ip}:${host_port}"
+        else
+            port_display="${host_port}"
+        fi
+
+        trust_proxy_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" 2>/dev/null | grep '^TRUST_PROXY=' | cut -d'=' -f2-)
+        [[ -z "$trust_proxy_env" ]] && trust_proxy_env="false"
 
         tz_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" 2>/dev/null | grep '^TZ=' | cut -d'=' -f2-)
         [[ -z "$tz_env" ]] && tz_env="未设置"
     else
         img_version="${RED}未安装${RESET}"
         port_display="N/A"
+        trust_proxy_env="N/A"
         tz_env="N/A"
     fi
 }
@@ -94,19 +103,7 @@ get_real_path() {
     fi
 }
 
-# 从容器日志提取 SETUP_TOKEN（若存在）
-print_setup_token_hint() {
-    local token_lines
-    token_lines=$(docker logs "$CONTAINER_NAME" 2>&1 | grep -i "SETUP_TOKEN" || true)
-    if [[ -n "$token_lines" ]]; then
-        echo -e "${CYAN}检测到以下 SETUP_TOKEN 相关日志：${RESET}"
-        echo "$token_lines"
-    else
-        echo -e "${YELLOW}提示: 当前日志中未匹配到 SETUP_TOKEN，可选择菜单 [7] 查看完整日志，或检查 ${real_path_data:-${BASE_DIR}/data} 是否已有历史数据。${RESET}"
-    fi
-}
-
-# 部署 Yundu
+# 部署 SSL Center
 install_utils() {
     check_dependencies
 
@@ -124,7 +121,7 @@ install_utils() {
 
     mkdir -p "$real_path_data"
 
-    echo -e "\n${CYAN}====== 2. 端口与时区配置 ======${RESET}"
+    echo -e "\n${CYAN}====== 2. 端口与安全访问配置 ======${RESET}"
 
     echo -ne "${YELLOW}请输入宿主机访问端口 [默认: ${DEFAULT_PORT}]: ${RESET}"
     read -r custom_port
@@ -134,45 +131,86 @@ install_utils() {
         return
     fi
 
+    echo -ne "${YELLOW}是否仅限本机 127.0.0.1 访问 (配合反向代理推荐 y)？(Y/n): ${RESET}"
+    read -r bind_local
+    local port_mapping
+    if [[ "$bind_local" == "n" || "$bind_local" == "N" ]]; then
+        port_mapping="${custom_port}:8080"
+    else
+        port_mapping="127.0.0.1:${custom_port}:8080"
+    fi
+
+    echo -ne "${YELLOW}是否开启 TRUST_PROXY (通过 Nginx/Caddy 反代 HTTPS 时建议开启)？(Y/n): ${RESET}"
+    read -r trust_proxy_input
+    local trust_proxy_val="true"
+    if [[ "$trust_proxy_input" == "n" || "$trust_proxy_input" == "N" ]]; then
+        trust_proxy_val="false"
+    fi
+
     echo -ne "${YELLOW}请输入时区 TZ [默认: Asia/Shanghai]: ${RESET}"
     read -r tz_val
     [[ -z "$tz_val" ]] && tz_val="Asia/Shanghai"
 
+    echo -e "\n${CYAN}====== 3. 可选 Caddy Local 管理挂载 ======${RESET}"
+    echo -ne "${YELLOW}是否挂载宿主机 Docker Socket 与 /opt/caddy 目录以启用内置 Local 模式？(y/N): ${RESET}"
+    read -r mount_caddy
+    local extra_volumes=""
+    if [[ "$mount_caddy" == "y" || "$mount_caddy" == "Y" ]]; then
+        mkdir -p /opt/caddy /opt/caddy/certs
+        extra_volumes=$'      - /var/run/docker.sock:/var/run/docker.sock\n      - /opt/caddy:/opt/caddy\n      - /opt/caddy/certs:/opt/caddy/certs'
+    fi
+
     echo -e "${YELLOW}正在生成 .env 与 docker-compose.yml...${RESET}"
     cat <<EOF > "$ENV_FILE"
 TZ=${tz_val}
+DATA_DIR=/data
+LISTEN_ADDR=:8080
+TRUST_PROXY=${trust_proxy_val}
 EOF
     chmod 600 "$ENV_FILE"
 
     cat <<EOF > "$COMPOSE_FILE"
 services:
-  yundu:
+  ssl-center:
     image: ${IMAGE_NAME}
     container_name: ${CONTAINER_NAME}
     restart: unless-stopped
+    stop_grace_period: 20s
     ports:
-      - "${custom_port}:9090"
-    volumes:
-      - ${path_data_raw}:/app/data
+      - "${port_mapping}"
     environment:
-      - TZ=\${TZ:-Asia/Shanghai}
+      TZ: \${TZ:-Asia/Shanghai}
+      DATA_DIR: \${DATA_DIR:-/data}
+      LISTEN_ADDR: \${LISTEN_ADDR:-:8080}
+      TRUST_PROXY: "\${TRUST_PROXY:-true}"
+    volumes:
+      - ${path_data_raw}:/data
 EOF
 
-    echo -e "${YELLOW}正在通过 Docker Compose 启动 Yundu...${RESET}"
+    if [[ -n "$extra_volumes" ]]; then
+        echo "$extra_volumes" >> "$COMPOSE_FILE"
+    fi
+
+    echo -e "${YELLOW}正在通过 Docker Compose 启动 SSL Center...${RESET}"
     (cd "$BASE_DIR" && docker compose up -d --force-recreate)
 
     echo -e "${YELLOW}等待容器初始化 (约3秒)...${RESET}"
     sleep 3
 
     echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}      Yundu 部署成功！          ${RESET}"
+    echo -e "${GREEN}    SSL Center 部署成功！       ${RESET}"
     echo -e "${GREEN}================================${RESET}"
-    echo -e "${YELLOW}访问地址       : http://${DETECT_IP}:${custom_port}${RESET}"
+    if [[ "$port_mapping" == 127.0.0.1:* ]]; then
+        echo -e "${YELLOW}本地监听地址   : http://127.0.0.1:${custom_port}${RESET}"
+        echo -e "${YELLOW}公网访问提示   : 请通过前端反向代理指向 127.0.0.1:${custom_port}${RESET}"
+    else
+        echo -e "${YELLOW}公网访问地址   : http://${DETECT_IP}:${custom_port}${RESET}"
+    fi
+    echo -e "${YELLOW}TRUST_PROXY    : ${trust_proxy_val}${RESET}"
     echo -e "${YELLOW}时区配置 (TZ)  : ${tz_val}${RESET}"
     echo -e "${YELLOW}数据挂载路径   : ${real_path_data}${RESET}"
     echo -e "${YELLOW}配置文件路径   : ${COMPOSE_FILE}${RESET}"
     echo -e "${GREEN}================================${RESET}"
-    print_setup_token_hint
 }
 
 # 更新镜像
@@ -181,14 +219,14 @@ update_utils() {
         echo -e "${RED}错误: 未检测到配置文件，请先执行选项 1 进行部署！${RESET}"
         return
     fi
-    echo -e "${YELLOW}正在从远端拉取 Yundu 最新镜像...${RESET}"
+    echo -e "${YELLOW}正在从远端拉取 SSL Center 最新镜像...${RESET}"
     (cd "$BASE_DIR" && docker compose pull && docker compose up -d --remove-orphans)
     echo -e "${GREEN}更新完成！容器已处于最新状态。${RESET}"
 }
 
 # 卸载容器
 uninstall_utils() {
-    echo -e "${RED}警告: 卸载如果清理数据，将永久丢失您的 Yundu 数据及配置！${RESET}"
+    echo -e "${RED}警告: 卸载如果清理数据，将永久丢失您的 SSL Center 证书与配置数据！${RESET}"
     echo -ne "${YELLOW}确定要卸载并删除 ${CONTAINER_NAME} 容器吗？(y/n): ${RESET}"
     read -r confirm
     if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
@@ -211,11 +249,7 @@ uninstall_utils() {
 start_utils() { (cd "$BASE_DIR" && docker compose start) && echo -e "${GREEN}容器已启动${RESET}"; }
 stop_utils() { (cd "$BASE_DIR" && docker compose stop) && echo -e "${YELLOW}容器已停止${RESET}"; }
 restart_utils() { (cd "$BASE_DIR" && docker compose restart) && echo -e "${GREEN}容器已重启${RESET}"; }
-logs_utils() {
-    print_setup_token_hint
-    echo -e "${CYAN}正在进入实时日志（按 Ctrl+C 退出）...${RESET}"
-    docker logs -f "$CONTAINER_NAME"
-}
+logs_utils() { docker logs -f "$CONTAINER_NAME"; }
 
 show_info() {
     get_status_info
@@ -223,6 +257,7 @@ show_info() {
     echo -e "${YELLOW}当前状态       : $status"
     echo -e "${YELLOW}镜像名称       : ${img_version}${RESET}"
     echo -e "${YELLOW}当前映射端口   : ${port_display}${RESET}"
+    echo -e "${YELLOW}TRUST_PROXY    : ${trust_proxy_env}${RESET}"
     echo -e "${YELLOW}时区 (TZ)      : ${tz_env}${RESET}"
     echo -e "${YELLOW}配置目录       : ${BASE_DIR}${RESET}"
     echo -e "${GREEN}================================${RESET}"
@@ -232,7 +267,7 @@ menu() {
     clear
     get_status_info
     echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}     ◈ Yundu 管理面板 ◈         ${RESET}"
+    echo -e "${GREEN}   ◈ SSL Center 管理面板 ◈      ${RESET}"
     echo -e "${GREEN}================================${RESET}"
     echo -e "${GREEN}状态 :${RESET} $status"
     echo -e "${GREEN}端口 :${RESET} ${YELLOW}${port_display}${RESET}"

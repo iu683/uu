@@ -1,74 +1,43 @@
 #!/bin/bash
 
-GREEN="\033[32m"
+GREEN='\033[0;32m'
+LIGHT_GREEN='\033[1;32m'
+YELLOW="\033[33m"
 RED="\033[31m"
-RESET="\033[0m"
+NC='\033[0;0m' # 无颜色
 
-CHECK_URL="https://raw.githubusercontent.com/mihomoQ/IPQuality/main/ip.sh"
-
-run_check() {
-    mode=$1
-    name=$2
-
-    echo -e "${GREEN}正在执行：${name}...${RESET}"
-
-    case "$mode" in
-        socks5)
-            read -p "请输入 SOCKS5 (如 socks5://127.0.0.1:21080): " proxy
-            bash <(curl -Ls "$CHECK_URL") -x $proxy
-            ;;
-        http)
-            read -p "请输入 HTTP (如 http://127.0.0.1:21080): " proxy
-            bash <(curl -Ls "$CHECK_URL") -x $proxy
-            ;;
-        "")
-            bash <(curl -Ls "$CHECK_URL")
-            ;;
-        -4|-6)
-            bash <(curl -Ls "$CHECK_URL") "$mode"
-            ;;
-    esac
-
-    pause
-}
-
-pause() {
-    read -p $'\033[32m按回车返回菜单...\033[0m'
-    menu
-}
-
-menu() {
+# 菜单主循环
+while true; do
     clear
-    echo -e "${GREEN}=============================${RESET}"
-    echo -e "${GREEN}    ◈  IP 质量体检工具  ◈    ${RESET}"
-    echo -e "${GREEN}=============================${RESET}"
-    echo -e "${GREEN} 1) 双栈检测 (IPv4 + IPv6)${RESET}"
-    echo -e "${GREEN} 2) 仅 IPv4${RESET}"
-    echo -e "${GREEN} 3) 仅 IPv6${RESET}"
-    echo -e "${GREEN}-----------------------------${RESET}"
-    echo -e "${GREEN} 4) Socks5${RESET}"
-    echo -e "${GREEN} 5) HTTP${RESET}"
-    echo -e "${GREEN}-----------------------------${RESET}"
-    echo -e "${GREEN} 6) 节点检测${RESET}"
-    echo -e "${GREEN}-----------------------------${RESET}"
-    echo -e "${GREEN} 0) 退出${RESET}"
-    echo -e "${GREEN}=============================${RESET}"
-    read -p $'\033[32m 请选择: \033[0m' choice
+    echo -e "${GREEN}=================================${NC}"
+    echo -e "${GREEN}   ◈ Nori   DD Debian 13   ◈    ${NC}"
+    echo -e "${GREEN}=================================${NC}"
+    echo -e "${GREEN} 1. 国外VPS${NC}"
+    echo -e "${GREEN} 2. 国内VPS${NC}"
+    echo -e "${GREEN} 0. 退出${NC}"
+    echo -e "${GREEN}=================================${NC}"
+    echo -e -n "${GREEN} 请输入选项: ${NC}"
+    read -r opt
 
-    case $choice in
-        1) run_check "" "双栈检测" ;;
-        2) run_check -4 "IPv4 检测" ;;
-        3) run_check -6 "IPv6 检测" ;;
-        4) run_check socks5 "SOCKS5 代理检测" ;;
-        5) run_check http "HTTP 代理检测" ;;
-        6) bash <(curl -sL https://raw.githubusercontent.com/sistarry/toolbox/main/toy/ipqualitys.sh) ;;
-        0) exit 0 ;;
+    case $opt in
+        1)
+            echo -e "\n${GREEN}开始DD...${NC}\n"
+            curl -LO cdn.jsdelivr.net/gh/tabe-hodai/nori/nori.sh && sh nori.sh
+            echo -e -n "${LIGHT_GREEN}按任意键返回菜单...${NC}"
+            read -n 1 -s
+            ;;
+        2)
+            echo -e "\n${GREEN}开始DD...${NC}\n"
+            curl -LO cdn.jsdelivr.net/gh/tabe-hodai/nori/nori.sh && sh nori.sh --cn
+            echo -e -n "${LIGHT_GREEN}按任意键返回菜单...${NC}"
+            read -n 1 -s
+            ;;
+        0)
+            exit 0
+            ;;
         *)
-            echo -e "${RED}输入错误，请重新选择${RESET}"
-            sleep 1
-            menu
+            echo -e "\n${GREEN}无效选项，请重新输入${NC}"
+            sleep 2
             ;;
     esac
-}
-
-menu
+done

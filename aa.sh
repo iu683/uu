@@ -1,266 +1,156 @@
-#!/bin/bash
-# =================================================================
-# NextNav 导航服务 Docker Compose 管理面板 
-# =================================================================
+#!/usr/bin/env bash
+set -euo pipefail
 
-# 颜色
-RED="\033[31m"
-GREEN="\033[32m"
-YELLOW="\033[33m"
-CYAN="\033[36m"
-RESET="\033[0m"
+INSTALL_URL="https://raw.githubusercontent.com/genguzzz/sbpanel/main/install.sh"
 
-CONTAINER_NAME="nextnav"
-BASE_DIR="/opt/nextnav"
-COMPOSE_FILE="$BASE_DIR/docker-compose.yml"
+# 颜色定义
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+LIGHT_GREEN='\033[1;32m'
+YELLOW='\033[1;33m'
+PLAIN='\033[0m'
 
-# 检测依赖
-check_dependencies() {
-    if ! command -v docker &> /dev/null; then
-        echo -e "${RED}错误: 未检测到 Docker，请先安装 Docker！${RESET}"
+# 检查 root 权限
+check_root() {
+    if [[ $EUID -ne 0 ]]; then
+        echo -e "${RED}错误：请使用 root 用户运行此脚本！${PLAIN}"
         exit 1
     fi
 }
 
-# 动态获取容器状态与映射端口
-get_status_info() {
-    if ! command -v docker &> /dev/null; then
-        status="${RED}未安装 Docker${RESET}"
-        img_version="${RED}未安装${RESET}"
-        port_display="N/A"
-        return 0
-    fi
-    if [ "$(docker ps -q -f name=^/${CONTAINER_NAME}$)" ]; then
-        status="${GREEN}运行中${RESET}"
-    elif [ "$(docker ps -aq -f name=^/${CONTAINER_NAME}$)" ]; then
-        status="${RED}已停止${RESET}"
-    else
-        status="${RED}未部署${RESET}"
-    fi
-
-    if [ "$(docker ps -aq -f name=^/${CONTAINER_NAME}$)" ]; then
-        img_version=$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null)
-        [[ -z "$img_version" ]] && img_version="已安装"
-
-        # 准确提取容器 3000/tcp 对应的宿主机映射端口
-        webui_port=$(docker inspect -f '{{range $p, $conf := .NetworkSettings.Ports}}{{if eq $p "3000/tcp"}}{{index $conf 0}.HostPort}}{{end}}{{end}}' "$CONTAINER_NAME" 2>/dev/null)
-        [[ -z "$webui_port" ]] && webui_port="3000"
-        port_display="${webui_port}"
-    else
-        img_version="${RED}未安装${RESET}"
-        port_display="N/A"
+# 检查 curl
+check_deps() {
+    if ! command -v curl >/dev/null 2>&1; then
+        echo -e "${YELLOW}未检测到 curl，请先安装 curl 后再运行。${PLAIN}"
+        exit 1
     fi
 }
 
-# 获取公网 IP (兼容双栈环境)
-get_public_ip() {
-    local mode=${1:-"auto"}
-    local ip=""
-    
-    if [[ "$mode" == "v4" ]]; then
-        for url in "https://api.ipify.org" "https://4.ip.sb" "https://checkip.amazonaws.com"; do
-            ip=$(wget -qO- --timeout=3 --tries=1 -4 --no-check-certificate "$url" 2>/dev/null) && [[ -n "$ip" && "$ip" != *":" ]] && echo "$ip" && return 0
-        done
-    elif [[ "$mode" == "v6" ]]; then
-        for url in "https://api64.ipify.org" "https://6.ip.sb"; do
-            ip=$(wget -qO- --timeout=3 --tries=1 -6 --no-check-certificate "$url" 2>/dev/null) && [[ -n "$ip" && "$ip" == *":" ]] && echo "$ip" && return 0
-        done
-    else
-        for url in "https://api.ipify.org" "https://4.ip.sb"; do
-            ip=$(wget -qO- --timeout=3 --tries=1 -4 --no-check-certificate "$url" 2>/dev/null) && [[ -n "$ip" ]] && echo "$ip" && return 0
-        done
-        for url in "https://api64.ipify.org" "https://6.ip.sb"; do
-            ip=$(wget -qO- --timeout=3 --tries=1 --no-check-certificate "$url" 2>/dev/null) && [[ -n "$ip" ]] && echo "$ip" && return 0
-        done
-    fi
-    echo "127.0.0.1" && return 0
-}
+# 安装 Master 面板
+install_master() {
+    echo -e "\n${LIGHT_GREEN}--- 安装 sbpanel 面板 (Master) ---${PLAIN}"
+    read -rp "请输入 Web 监听地址 [默认: 127.0.0.1:8080]: " web_addr
+    web_addr=${web_addr:-127.0.0.1:8080}
 
-# 处理绝对路径与相对路径转换
-get_real_path() {
-    local input_path="$1"
-    local default_path="$2"
-    [[ -z "$input_path" ]] && input_path="$default_path"
+    read -rp "请输入 gRPC 监听端口 [默认: :9443]: " grpc_addr
+    grpc_addr=${grpc_addr:-:9443}
 
-    if [[ "$input_path" == "./"* ]]; then
-        echo "$BASE_DIR/${input_path#./}"
-    else
-        echo "$input_path"
-    fi
-}
-
-# 部署 NextNav
-install_utils() {
-    check_dependencies
-    
-    mkdir -p "$BASE_DIR"
-    DETECT_IP=$(get_public_ip)
-
-    echo -e "${CYAN}====== 1. 目录挂载自定义配置 ======${RESET}"
-    echo -e "${YELLOW}提示: 直接回车将默认采用同级路径下的 data 文件夹。${RESET}"
-    
-    echo -ne "${YELLOW}请输入数据(data)本地挂载路径 [默认: ./data]: ${RESET}"
-    read -r input_data
-    local path_data_raw="${input_data:-./data}"
-    local real_path_data=$(get_real_path "$path_data_raw" "./data")
-
-    mkdir -p "$real_path_data"
-    chmod -R 777 "$real_path_data"
-
-    echo -e "\n${CYAN}====== 2. 网络端口配置 ======${RESET}"
-    echo -ne "${YELLOW}请输入 NextNav Web 服务访问端口 [默认: 3000]: ${RESET}"
-    read -r custom_port
-    [[ -z "$custom_port" ]] && custom_port="3000"
-    if ! [[ "$custom_port" =~ ^[0-9]+$ ]]; then
-        echo -e "${RED}错误: 端口必须是纯数字！${RESET}"
-        return
-    fi
-
-    echo -e "\n${CYAN}====== 3. 管理员账号与初始化配置 ======${RESET}"
-    echo -ne "${YELLOW}请输入初始管理员用户名 [默认: admin]: ${RESET}"
-    read -r admin_user
-    [[ -z "$admin_user" ]] && admin_user="admin"
-
-    echo -ne "${YELLOW}请输入初始管理员密码 [默认: admin123]: ${RESET}"
-    read -r admin_pass
-    [[ -z "$admin_pass" ]] && admin_pass="admin123"
-
-    echo -ne "${YELLOW}首次启动是否导入演示数据 (true/false) [默认: false]: ${RESET}"
-    read -r import_sample
-    [[ -z "$import_sample" ]] && import_sample="false"
-    if [[ "$import_sample" != "true" && "$import_sample" != "false" ]]; then
-        echo -e "${YELLOW}输入无效，已自动设置为 false。${RESET}"
-        import_sample="false"
-    fi
-
-    # 动态生成纯净版 docker-compose.yml 配置文件
-    echo -e "${YELLOW}正在生成规范的 docker-compose.yml 配置文件...${RESET}"
-    cat <<EOF > "$COMPOSE_FILE"
-services:
-  nextnav:
-    image: hausen1012/nextnav
-    container_name: ${CONTAINER_NAME}
-    restart: unless-stopped
-    ports:
-      - "${custom_port}:3000"
-    volumes:
-      - ${path_data_raw}:/app/data
-    environment:
-      ADMIN_USERNAME: "${admin_user}"
-      ADMIN_PASSWORD: "${admin_pass}"
-      IMPORT_SAMPLE_DATA: "${import_sample}"
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-EOF
-
-    echo -e "${YELLOW}正在通过 Docker Compose 启动 NextNav...${RESET}"
-    cd "$BASE_DIR" && docker compose up -d --force-recreate
-
-    echo -e "${YELLOW}等待容器初始化 (约3秒)...${RESET}"
-    sleep 3
-
-    echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}        NextNav 部署成功！      ${RESET}"
-    echo -e "${GREEN}================================${RESET}"
-    echo -e "${YELLOW}访问地址      : http://${DETECT_IP}:${custom_port}${RESET}"
-    echo -e "${YELLOW}管理员账号    : ${admin_user}${RESET}"
-    echo -e "${YELLOW}管理员密码    : ${admin_pass}${RESET}"
-    echo -e "${YELLOW}演示数据导入  : ${import_sample}${RESET}"
-    echo -e "${YELLOW}数据挂载路径  : ${real_path_data}${RESET}"
-    echo -e "${YELLOW}配置文件路径  : $COMPOSE_FILE${RESET}"
-    echo -e "${GREEN}================================${RESET}"
-}
-
-# 更新 NextNav 镜像
-update_utils() {
-    if [[ ! -f "$COMPOSE_FILE" ]]; then
-        echo -e "${RED}错误: 未检测到配置文件，请先执行选项 1 进行部署！${RESET}"
-        return
-    fi
-    echo -e "${YELLOW}正在从远端拉取 NextNav 最新镜像...${RESET}"
-    cd "$BASE_DIR" && docker compose pull
-    docker compose up -d --remove-orphans
-    echo -e "${GREEN}更新完成！容器已处于最新状态。${RESET}"
-}
-
-# 卸载 NextNav
-uninstall_utils() {
-    echo -e "${RED}警告: 卸载如果清理数据，将永久丢失您的所有导航书签与配置！${RESET}"
-    echo -ne "${YELLOW}确定要卸载并删除 NextNav 容器吗？(y/n): ${RESET}"
-    read -r confirm
-    if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
-        if [ -f "$COMPOSE_FILE" ]; then
-            cd "$BASE_DIR" && docker compose down
-            echo -e "${GREEN}容器已停止并移除。${RESET}"
-            echo -ne "${RED}是否同时彻底删除本地全量挂载的数据目录？(y/n): ${RESET}"
-            read -r clean_data
-            if [ "$clean_data" = "y" ] || [ "$clean_data" = "Y" ]; then
-                rm -rf "$BASE_DIR"
-                echo -e "${GREEN}本地所有 NextNav 数据及配置已被彻底销毁。${RESET}"
-            fi
-        else
-            docker rm -f "$CONTAINER_NAME" 2>/dev/null
+    while true; do
+        read -rp "请输入公网 gRPC 地址 (例如 panel.example.com:9443): " public_grpc
+        if [[ -n "$public_grpc" ]]; then
+            break
         fi
-        echo -e "${GREEN}卸载完成！${RESET}"
+        echo -e "${RED}公网 gRPC 地址不能为空！${PLAIN}"
+    done
+
+    echo -e "\n${GREEN}即将执行以下命令：${PLAIN}"
+    echo "curl -fsSL ${INSTALL_URL} | sh -s -- master --web ${web_addr} --grpc ${grpc_addr} --public-grpc ${public_grpc}"
+    read -rp "确认开始安装？(y/N): " confirm
+    if [[ "${confirm,,}" != "y" ]]; then
+        echo -e "${YELLOW}已取消安装。${PLAIN}"
+        return
     fi
+
+    curl -fsSL "${INSTALL_URL}" | sh -s -- master \
+        --web "${web_addr}" \
+        --grpc "${grpc_addr}" \
+        --public-grpc "${public_grpc}"
+
+    echo -e "\n${LIGHT_GREEN}安装流程执行完毕！${PLAIN}"
+    echo -e "${GREEN}提示：${PLAIN}"
+    echo -e "1. 请记录上方打印的 ${LIGHT_GREEN}初始管理员密码${PLAIN}。"
+    echo -e "2. Web 默认只监听本机 (${web_addr})，请使用 Nginx 或 Caddy 配置 HTTPS 反代。"
+    echo -e "3. 请确保防火墙已放行 gRPC 端口 (${grpc_addr})。"
 }
 
-start_utils() { cd "$BASE_DIR" && docker compose start && echo -e "${GREEN}容器已启动${RESET}"; }
-stop_utils() { cd "$BASE_DIR" && docker compose stop && echo -e "${YELLOW}容器已停止${RESET}"; }
-restart_utils() { cd "$BASE_DIR" && docker compose restart && echo -e "${GREEN}容器已重启${RESET}"; }
-logs_utils() { docker logs -f "$CONTAINER_NAME"; }
-
-show_info() {
-    get_status_info
-    DETECT_IP=$(get_public_ip)
-    echo -e "${GREEN}================================${RESET}"
-    echo -e "${YELLOW}当前状态      : $status"
-    echo -e "${YELLOW}镜像名称      : ${img_version}${RESET}"
-    echo -e "${YELLOW}访问地址      : http://${DETECT_IP}:${port_display}${RESET}"
-    echo -e "${YELLOW}配置文件路径  : $COMPOSE_FILE${RESET}"
-    echo -e "${GREEN}================================${RESET}"
+# 升级
+upgrade_sbpanel() {
+    echo -e "\n${LIGHT_GREEN}--- 升级 sbpanel ---${PLAIN}"
+    curl -fsSL "${INSTALL_URL}" | sh -s -- upgrade
+    echo -e "\n${LIGHT_GREEN}升级流程执行完毕！${PLAIN}"
 }
 
-menu() {
-    clear
-    get_status_info
-    echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}    ◈  NextNav 管理面板  ◈    ${RESET}"
-    echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}状态 :${RESET} $status"
-    echo -e "${GREEN}端口 :${RESET} ${YELLOW}${port_display}${RESET}"
-    echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}1. 部署启动${RESET}"
-    echo -e "${GREEN}2. 更新容器${RESET}"
-    echo -e "${GREEN}3. 卸载容器${RESET}"
-    echo -e "${GREEN}4. 启动容器${RESET}"
-    echo -e "${GREEN}5. 停止容器${RESET}"
-    echo -e "${GREEN}6. 重启容器${RESET}"
-    echo -e "${GREEN}7. 查看日志${RESET}"
-    echo -e "${GREEN}8. 查看配置${RESET}"
-    echo -e "${GREEN}0. 退出${RESET}"
-    echo -e "${GREEN}================================${RESET}"
-    echo -ne "${GREEN}请输入选项: ${RESET}"
-    read -r choice
-    case "$choice" in
-        1) install_utils ;;
-        2) update_utils ;;
-        3) uninstall_utils ;;
-        4) start_utils ;;
-        5) stop_utils ;;
-        6) restart_utils ;;
-        7) logs_utils ;;
-        8) show_info ;;
-        0) exit 0 ;;
-        *) echo -e "${RED}无效选项${RESET}" ;;
-    esac
+# 查看状态
+status_sbpanel() {
+    echo -e "\n${LIGHT_GREEN}--- sbpanel 运行状态 ---${PLAIN}"
+    curl -fsSL "${INSTALL_URL}" | sh -s -- status
 }
 
-while true; do
-    menu
-    echo -ne "${YELLOW}按回车键继续...${RESET}"
-    read -r
-done
+# 卸载 node (--purge)
+uninstall_node() {
+    echo -e "\n${RED}--- 卸载 sbpanel 节点 (node --purge) ---${PLAIN}"
+    echo -e "${YELLOW}警告：此操作将彻底卸载 node 并清除相关数据！${PLAIN}"
+    read -rp "确认继续？请输入 YES 确认: " confirm
+    if [[ "$confirm" != "YES" ]]; then
+        echo -e "${YELLOW}已取消卸载。${PLAIN}"
+        return
+    fi
+    curl -fsSL "${INSTALL_URL}" | sh -s -- uninstall node --purge
+    echo -e "\n${LIGHT_GREEN}卸载流程执行完毕！${PLAIN}"
+}
+
+# 反代配置参考
+show_proxy_tip() {
+    echo -e "\n${LIGHT_GREEN}--- Caddy 反向代理配置参考 ---${PLAIN}"
+    cat <<'TIP'
+panel.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+TIP
+    echo -e "\n${LIGHT_GREEN}--- Nginx 反向代理配置参考 ---${PLAIN}"
+    cat <<'TIP'
+server {
+    listen 443 ssl http2;
+    server_name panel.example.com;
+
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+TIP
+}
+
+# 暂停返回菜单
+pause() {
+    echo ""
+    read -rp "按回车键返回主菜单..." _
+}
+
+# 主菜单（全绿色风格）
+main_menu() {
+    while true; do
+        clear
+        echo -e "${GREEN}==========================================${PLAIN}"
+        echo -e "${LIGHT_GREEN}          sbpanel 管理菜单            ${PLAIN}"
+        echo -e "${GREEN}==========================================${PLAIN}"
+        echo -e "${GREEN}  1. 安装面板 (Master)${PLAIN}"
+        echo -e "${GREEN}  2. 升级 sbpanel${PLAIN}"
+        echo -e "${GREEN}  3. 查看运行状态${PLAIN}"
+        echo -e "${GREEN}  4. 卸载节点 (node --purge)${PLAIN}"
+        echo -e "${GREEN}  5. 查看 Caddy / Nginx 反代配置参考${PLAIN}"
+        echo -e "${GREEN}  0. 退出${PLAIN}"
+        echo -e "${GREEN}==========================================${PLAIN}"
+        read -rp "$(echo -e "${LIGHT_GREEN}请输入选项 [0-5]: ${PLAIN}")" choice
+
+        case "$choice" in
+            1) install_master; pause ;;
+            2) upgrade_sbpanel; pause ;;
+            3) status_sbpanel; pause ;;
+            4) uninstall_node; pause ;;
+            5) show_proxy_tip; pause ;;
+            0) echo -e "${LIGHT_GREEN}已退出。${PLAIN}"; exit 0 ;;
+            *) echo -e "${RED}无效选项，请输入 0-5。${PLAIN}"; sleep 1 ;;
+        esac
+    done
+}
+
+check_root
+check_deps
+main_menu

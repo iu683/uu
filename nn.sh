@@ -1,6 +1,6 @@
 #!/bin/bash
 # =================================================================
-# Legado-Server 阅读服务 Docker Compose 管理面板 
+# NextNav 导航服务 Docker Compose 管理面板 
 # =================================================================
 
 # 颜色
@@ -10,8 +10,8 @@ YELLOW="\033[33m"
 CYAN="\033[36m"
 RESET="\033[0m"
 
-CONTAINER_NAME="legado-server"
-BASE_DIR="/opt/legado-server"
+CONTAINER_NAME="nextnav"
+BASE_DIR="/opt/nextnav"
 COMPOSE_FILE="$BASE_DIR/docker-compose.yml"
 
 # 检测依赖
@@ -42,9 +42,11 @@ get_status_info() {
         img_version=$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null)
         [[ -z "$img_version" ]] && img_version="已安装"
 
-        # 准确提取容器 8080/tcp 对应的宿主机映射端口
-        webui_port=$(docker inspect -f '{{range $p, $conf := .NetworkSettings.Ports}}{{if eq $p "8080/tcp"}}{{index $conf 0}.HostPort}}{{end}}{{end}}' "$CONTAINER_NAME" 2>/dev/null)
-        [[ -z "$webui_port" ]] && webui_port="8080"
+        # 修正 Go 模板括号，准确提取宿主机映射端口
+        webui_port=$(docker inspect -f '{{range $p, $conf := .NetworkSettings.Ports}}{{if eq $p "3000/tcp"}}{{(index $conf 0).HostPort}}{{end}}{{end}}' "$CONTAINER_NAME" 2>/dev/null)
+        # 兜底：若容器已停止(NetworkSettings.Ports为空)，从 HostConfig 读取
+        [[ -z "$webui_port" ]] && webui_port=$(docker inspect -f '{{range $p, $conf := .HostConfig.PortBindings}}{{if eq $p "3000/tcp"}}{{(index $conf 0).HostPort}}{{end}}{{end}}' "$CONTAINER_NAME" 2>/dev/null)
+        [[ -z "$webui_port" ]] && webui_port="3000"
         port_display="${webui_port}"
     else
         img_version="${RED}未安装${RESET}"
@@ -89,7 +91,7 @@ get_real_path() {
     fi
 }
 
-# 部署 Legado-Server
+# 部署 NextNav
 install_utils() {
     check_dependencies
     
@@ -97,97 +99,99 @@ install_utils() {
     DETECT_IP=$(get_public_ip)
 
     echo -e "${CYAN}====== 1. 目录挂载自定义配置 ======${RESET}"
-    echo -e "${YELLOW}提示: 直接回车将默认采用同级路径下的 ls_data 文件夹。${RESET}"
+    echo -e "${YELLOW}提示: 直接回车将默认采用同级路径下的 data 文件夹。${RESET}"
     
-    echo -ne "${YELLOW}请输入数据(ls_data)本地挂载路径 [默认: ./ls_data]: ${RESET}"
+    echo -ne "${YELLOW}请输入数据(data)本地挂载路径 [默认: ./data]: ${RESET}"
     read -r input_data
-    local path_data_raw="${input_data:-./ls_data}"
-    local real_path_data=$(get_real_path "$path_data_raw" "./ls_data")
+    local path_data_raw="${input_data:-./data}"
+    local real_path_data=$(get_real_path "$path_data_raw" "./data")
 
     mkdir -p "$real_path_data"
     chmod -R 777 "$real_path_data"
 
     echo -e "\n${CYAN}====== 2. 网络端口配置 ======${RESET}"
-    echo -ne "${YELLOW}请输入 Legado-Server Web 访问端口 [默认: 8080]: ${RESET}"
+    echo -ne "${YELLOW}请输入 NextNav Web 服务访问端口 [默认: 3000]: ${RESET}"
     read -r custom_port
-    [[ -z "$custom_port" ]] && custom_port="8080"
+    [[ -z "$custom_port" ]] && custom_port="3000"
     if ! [[ "$custom_port" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}错误: 端口必须是纯数字！${RESET}"
         return
     fi
 
-    echo -e "\n${CYAN}====== 3. 管理员密码与安全配置 ======${RESET}"
-    local rand_pass
-    rand_pass=$(tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16)
-    [[ -z "$rand_pass" ]] && rand_pass="Legado$(date +%s)!"
-    
-    echo -ne "${YELLOW}请输入管理员密码 (至少12位) [回车自动生成随机强密码]: ${RESET}"
-    read -r admin_pass
-    [[ -z "$admin_pass" ]] && admin_pass="$rand_pass"
-    
-    if [ "${#admin_pass}" -lt 12 ]; then
-        echo -e "${RED}错误: 密码长度必须至少为 12 个字符！${RESET}"
-        return
-    fi
+    echo -e "\n${CYAN}====== 3. 管理员账号与初始化配置 ======${RESET}"
+    echo -ne "${YELLOW}请输入初始管理员用户名 [默认: admin]: ${RESET}"
+    read -r admin_user
+    [[ -z "$admin_user" ]] && admin_user="admin"
 
-    echo -ne "${YELLOW}是否启用 Secure Cookies (公网HTTPS选 true，HTTP选 false) [默认: false]: ${RESET}"
-    read -r secure_cookies
-    [[ -z "$secure_cookies" ]] && secure_cookies="false"
-    if [[ "$secure_cookies" != "true" && "$secure_cookies" != "false" ]]; then
+    echo -ne "${YELLOW}请输入初始管理员密码 [默认: admin123]: ${RESET}"
+    read -r admin_pass
+    [[ -z "$admin_pass" ]] && admin_pass="admin123"
+
+    echo -ne "${YELLOW}首次启动是否导入演示数据 (true/false) [默认: false]: ${RESET}"
+    read -r import_sample
+    [[ -z "$import_sample" ]] && import_sample="false"
+    if [[ "$import_sample" != "true" && "$import_sample" != "false" ]]; then
         echo -e "${YELLOW}输入无效，已自动设置为 false。${RESET}"
-        secure_cookies="false"
+        import_sample="false"
     fi
 
     # 动态生成纯净版 docker-compose.yml 配置文件
     echo -e "${YELLOW}正在生成规范的 docker-compose.yml 配置文件...${RESET}"
     cat <<EOF > "$COMPOSE_FILE"
 services:
-  legado-server:
-    image: ghcr.io/lukelzlz/legado-server:latest
+  nextnav:
+    image: hausen1012/nextnav
     container_name: ${CONTAINER_NAME}
     restart: unless-stopped
     ports:
-      - "${custom_port}:8080"
-    environment:
-      ADMIN_PASSWORD: "${admin_pass}"
-      LEGADO_SECURE_COOKIES: "${secure_cookies}"
+      - "${custom_port}:3000"
     volumes:
-      - ${path_data_raw}:/data
+      - ${path_data_raw}:/app/data
+    environment:
+      ADMIN_USERNAME: "${admin_user}"
+      ADMIN_PASSWORD: "${admin_pass}"
+      IMPORT_SAMPLE_DATA: "${import_sample}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 EOF
 
-    echo -e "${YELLOW}正在通过 Docker Compose 启动 Legado-Server...${RESET}"
+    echo -e "${YELLOW}正在通过 Docker Compose 启动 NextNav...${RESET}"
     cd "$BASE_DIR" && docker compose up -d --force-recreate
 
     echo -e "${YELLOW}等待容器初始化 (约3秒)...${RESET}"
     sleep 3
 
     echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}    Legado-Server 部署成功！    ${RESET}"
+    echo -e "${GREEN}        NextNav 部署成功！      ${RESET}"
     echo -e "${GREEN}================================${RESET}"
     echo -e "${YELLOW}访问地址      : http://${DETECT_IP}:${custom_port}${RESET}"
+    echo -e "${YELLOW}管理员账号    : ${admin_user}${RESET}"
     echo -e "${YELLOW}管理员密码    : ${admin_pass}${RESET}"
-    echo -e "${YELLOW}SecureCookies : ${secure_cookies}${RESET}"
+    echo -e "${YELLOW}演示数据导入  : ${import_sample}${RESET}"
     echo -e "${YELLOW}数据挂载路径  : ${real_path_data}${RESET}"
     echo -e "${YELLOW}配置文件路径  : $COMPOSE_FILE${RESET}"
     echo -e "${GREEN}================================${RESET}"
 }
 
-# 更新 Legado-Server 镜像
+# 更新 NextNav 镜像
 update_utils() {
     if [[ ! -f "$COMPOSE_FILE" ]]; then
         echo -e "${RED}错误: 未检测到配置文件，请先执行选项 1 进行部署！${RESET}"
         return
     fi
-    echo -e "${YELLOW}正在从远端拉取 Legado-Server 最新镜像...${RESET}"
+    echo -e "${YELLOW}正在从远端拉取 NextNav 最新镜像...${RESET}"
     cd "$BASE_DIR" && docker compose pull
     docker compose up -d --remove-orphans
     echo -e "${GREEN}更新完成！容器已处于最新状态。${RESET}"
 }
 
-# 卸载 Legado-Server
+# 卸载 NextNav
 uninstall_utils() {
-    echo -e "${RED}警告: 卸载如果清理数据，将永久丢失您的所有书架、书源及阅读进度！${RESET}"
-    echo -ne "${YELLOW}确定要卸载并删除 Legado-Server 容器吗？(y/n): ${RESET}"
+    echo -e "${RED}警告: 卸载如果清理数据，将永久丢失您的所有导航书签与配置！${RESET}"
+    echo -ne "${YELLOW}确定要卸载并删除 NextNav 容器吗？(y/n): ${RESET}"
     read -r confirm
     if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
         if [ -f "$COMPOSE_FILE" ]; then
@@ -197,7 +201,7 @@ uninstall_utils() {
             read -r clean_data
             if [ "$clean_data" = "y" ] || [ "$clean_data" = "Y" ]; then
                 rm -rf "$BASE_DIR"
-                echo -e "${GREEN}本地所有 Legado-Server 数据及配置已被彻底销毁。${RESET}"
+                echo -e "${GREEN}本地所有 NextNav 数据及配置已被彻底销毁。${RESET}"
             fi
         else
             docker rm -f "$CONTAINER_NAME" 2>/dev/null
@@ -226,7 +230,7 @@ menu() {
     clear
     get_status_info
     echo -e "${GREEN}================================${RESET}"
-    echo -e "${GREEN}  ◈  Legado-Server 管理面板  ◈ ${RESET}"
+    echo -e "${GREEN}    ◈  NextNav 管理面板  ◈    ${RESET}"
     echo -e "${GREEN}================================${RESET}"
     echo -e "${GREEN}状态 :${RESET} $status"
     echo -e "${GREEN}端口 :${RESET} ${YELLOW}${port_display}${RESET}"
